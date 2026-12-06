@@ -7,6 +7,7 @@ import pageRoutes from './routes/pages'; // ★追加
 import uploadRoutes from './routes/uploads'; // ★追加
 import apiKeyRoutes from './routes/apiKeys';
 import secretRoutes from './routes/secrets';
+import { assertMasterKeyConfigured } from './utils/secretKeys';
 import passkeyRoutes from './routes/passkeys';
 import { runMigrations } from './migrate';
 import { startMailWorker, mailConfig } from './mail';
@@ -51,6 +52,15 @@ app.get('/api/health', (req, res) => {
 });
 
 async function start() {
+  // ユーザ鍵ラップ用のマスターキー（MOTION_SECRET_MASTER_KEY）が無い状態では
+  // 絶対に起動しない。旧形式の平文保存へ黙って戻るフォールバックは設けない
+  // （気付かないうちに鍵保全が無効化される事故を防ぐため）。
+  try {
+    assertMasterKeyConfigured();
+  } catch (err) {
+    console.error('❌ マスターキー設定エラー:', (err as Error).message);
+    process.exit(1);
+  }
   try {
     const applied = await runMigrations();
     if (applied.length > 0) console.log('📦 マイグレーション適用:', applied.join(', '));

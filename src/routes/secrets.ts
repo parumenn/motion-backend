@@ -2,38 +2,59 @@ import express from 'express';
 import crypto from 'crypto';
 import { pool } from '../db';
 import { authenticateToken, requireWriteAccess, requireStepUp } from '../middleware/auth';
+import { isWrappedKey, wrapUserKey, unwrapUserKey } from '../utils/secretKeys';
 
 const router = express.Router();
 
-// シークレット暗号化／復号は「人間のログインセッション（JWT）」専用にする。
-// APIキーでは使わせない（apiKeys ルートと同じ方針）。
-// 復号は平文を取り出す操作なので、ルート側で step-up 認証（直近5分以内の
-// 再認証）を必須とする。暗号化は平文を預けるだけなので step-up は不要。
-router.use(authenticateToken, requireWriteAccess);
+// 暗号化は「人間のログインセッション（JWT）」専用（APIキーでは使わせない）。
+// 復号は平文を取り出す操作なので、原則として JWT + step-up 認証（直近5分以内の
+// 再認証）を必須とする。例外として、secrets:decrypt スコープを持つ APIキーに
+// 限り step-up なしでの復号を許可する（自動化用途。失敗時のレート制限は
+// JWT 経路と共通でそのまま効かせる）。
+router.use(authenticateToken);
 
 // 暗号文フォーマット: "mv1:" + base64(nonce(12) || ciphertext || authTag(16))
 // 鍵はユーザ単位の 256bit。暗号文はサーバに保存せず、変換のみを行う。
+// ユーザ鍵の保存形態は utils/secretKeys（マスターキーでラップ）を参照。
 // 平文・暗号文は絶対にログへ出さないこと。
 const FORMAT_PREFIX = 'mv1:';
 const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
 const MAX_PLAINTEXT_CHARS = 4096;
 const MAX_CIPHERTEXT_CHARS = 16384;
+const DECRYPT_SCOPE = 'secrets:decrypt';
 
 // ユーザ鍵を取得する。無ければランダムに生成して登録する（初回利用時の遅延払い出し）。
 // 同時リクエストでも競合しないよう INSERT ... ON CONFLICT DO NOTHING の後に再 SELECT する。
+// 保存が旧形式（平文 base64）の場合は、鍵そのものは変えずにラップ形式で
+// 保存し直す（遅延移行）。移行の UPDATE は元の値が一致する時だけ行い、競合しても安全。
 async function getOrCreateUserKey(userId: string): Promise<Buffer> {
   const existing = await pool.query('SELECT key_b64 FROM user_secret_keys WHERE user_id = $1', [userId]);
   if (existing.rows.length > 0) {
-    return Buffer.from(existing.rows[0].key_b64, 'base64');
+    const stored: string = existing.rows[0].key_b64;
+    if (isWrappedKey(stored)) {
+      return unwrapUserKey(userId, stored);
+    }
+    const key = Buffer.from(stored, 'base64');
+    try {
+      await pool.query(
+        'UPDATE user_secret_keys SET key_b64 = $2 WHERE user_id = $1 AND key_b64 = $3',
+        [userId, wrapUserKey(userId, key), stored]
+      );
+    } catch (error) {
+      // 移行に失敗しても復号自体は継続できる（次回読み取り時に再試行される）
+      console.error('ユーザ鍵のラップ移行に失敗しました:', error);
+    }
+    return key;
   }
   const key = crypto.randomBytes(32);
   await pool.query(
     'INSERT INTO user_secret_keys (user_id, key_b64) VALUES ($1, $2) ON CONFLICT (user_id) DO NOTHING',
-    [userId, key.toString('base64')]
+    [userId, wrapUserKey(userId, key)]
   );
   const created = await pool.query('SELECT key_b64 FROM user_secret_keys WHERE user_id = $1', [userId]);
-  return Buffer.from(created.rows[0].key_b64, 'base64');
+  const storedCreated: string = created.rows[0].key_b64;
+  return isWrappedKey(storedCreated) ? unwrapUserKey(userId, storedCreated) : Buffer.from(storedCreated, 'base64');
 }
 
 // 復号失敗のレート制限（auth.ts のログイン制限と同じインメモリ方式）
@@ -42,6 +63,7 @@ async function getOrCreateUserKey(userId: string): Promise<Buffer> {
 // ・成功時はそのユーザのカウンタを消去する
 // ・複数 Pod では Pod ごとにカウンタを持つため実効上限は Pod 数倍になるが、
 //   総当たりの抑止としては十分な水準（ログイン制限と同じ割り切り）。
+// ・APIキー経路でも同じカウンタ（userId 単位）を使う。
 const DECRYPT_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILED_PER_USER = 20;
 const MAX_FAILED_GLOBAL = 200;
@@ -85,7 +107,8 @@ function clearDecryptFailures(userId: string): void {
 
 // 暗号化 (POST /api/secrets/encrypt)
 // 平文を受け取り暗号文を返す。どちらもサーバには保存しない。
-router.post('/encrypt', async (req, res) => {
+// 従来どおり JWT 専用（requireWriteAccess で APIキーを排除する）。
+router.post('/encrypt', requireWriteAccess, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
     const userId = (req as any).user.userId;
@@ -110,10 +133,25 @@ router.post('/encrypt', async (req, res) => {
   }
 });
 
+// 復号の入口の関所。
+// ・APIキー：secrets:decrypt スコープがある場合のみ許可（step-up は適用しない）
+// ・JWT：従来どおり step-up 認証を必須とする
+const requireDecryptAccess = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  const user = (req as any).user;
+  if (user && user.isApiKey) {
+    if (!user.scopes || !user.scopes.includes(DECRYPT_SCOPE)) {
+      return res.status(403).json({ error: `${DECRYPT_SCOPE} スコープが許可されていません` });
+    }
+    return next();
+  }
+  return requireStepUp(req, res, next);
+};
+
 // 復号 (POST /api/secrets/decrypt)
-// step-up 認証必須。暗号文を受け取り平文を返す。どちらもサーバには保存しない。
+// JWT 経路は step-up 認証必須。secrets:decrypt スコープの APIキーでも可。
+// 暗号文を受け取り平文を返す。どちらもサーバには保存しない。
 // 失敗理由（形式不正・他ユーザの鍵・改ざん）は区別せず、同じ文言で返す。
-router.post('/decrypt', requireStepUp, async (req, res) => {
+router.post('/decrypt', requireDecryptAccess, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const userId = (req as any).user.userId;
   try {
