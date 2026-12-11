@@ -92,9 +92,55 @@ export function fingerprintOfToken(token: string): string {
   return sha256hex(token || '');
 }
 
+// ---- セッション Cookie (SESS-07 / F1) ----
+// Web UI の JWT は localStorage ではなく httpOnly Cookie で保持する。
+// __Host- プレフィックスの要件: Secure, Path=/, Domain なし。
+export const SESSION_COOKIE_NAME = '__Host-motion_session';
+// JWT の有効期間 (issueTokenForUser の expiresIn: '7d') と一致させる
+export const SESSION_COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+
+export function parseCookies(req: any): Record<string, string> {
+  const header = req?.headers?.['cookie'] as string | undefined;
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const name = part.slice(0, idx).trim();
+    const raw = part.slice(idx + 1).trim();
+    try { out[name] = decodeURIComponent(raw); } catch { out[name] = raw; }
+  }
+  return out;
+}
+
+export function getSessionCookieToken(req: any): string | null {
+  const value = parseCookies(req)[SESSION_COOKIE_NAME];
+  return value ? value : null;
+}
+
+// Bearer を優先し、無ければセッション Cookie を返す。認証元も返す。
+export function getRequestCredential(req: any): { token: string | null; viaCookie: boolean } {
+  const authHeader = req?.headers?.['authorization'] as string | undefined;
+  const bearer = authHeader && authHeader.split(' ')[1];
+  if (bearer) return { token: bearer, viaCookie: false };
+  const cookieToken = getSessionCookieToken(req);
+  if (cookieToken) return { token: cookieToken, viaCookie: true };
+  return { token: null, viaCookie: false };
+}
+
+export function setSessionCookie(res: any, token: string): void {
+  res.setHeader('Set-Cookie',
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${SESSION_COOKIE_MAX_AGE_SECONDS}`);
+}
+
+export function clearSessionCookie(res: any): void {
+  res.setHeader('Set-Cookie',
+    `${SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`);
+}
+
 // JWT の指紋（チャレンジの発行元セッション紐付け用。マイボードの session_id 相当）
+// Cookie 認証でも同じセッションとして扱えるよう Bearer / Cookie 両対応にする。
 export function tokenFingerprint(req: any): string {
-  const authHeader = req.headers?.['authorization'] as string | undefined;
-  const token = authHeader && authHeader.split(' ')[1];
+  const { token } = getRequestCredential(req);
   return sha256hex(token || '');
 }
