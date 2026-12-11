@@ -12,6 +12,7 @@ import {
   issueTokenForUser,
   markStepUp,
   tokenFingerprint,
+  setSessionCookie,
 } from '../utils/authHelpers';
 
 // マイボード routes/passkeys.ts（step-up 強化後の最終形）の Motion 移植。
@@ -293,6 +294,7 @@ router.post('/passkeys/login/verify', async (req, res) => {
       [authenticationInfo.newCounter, passkey.credential_id, target.id]
     );
     const { token, user } = await issueTokenForUser(target);
+    setSessionCookie(res, token);
     return res.json({ ok: true, token, user });
   } catch (error) {
     console.error(error);

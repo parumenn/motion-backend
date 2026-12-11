@@ -2,15 +2,56 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { pool } from '../db';
-import { isStepUpFresh, tokenFingerprint } from '../utils/authHelpers';
+import { isStepUpFresh, tokenFingerprint, getRequestCredential } from '../utils/authHelpers';
+import { mailConfig } from '../mail';
+
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+// CSRF チェック (books アプリの originOk と同型):
+// Cookie は ambient credential のため、Cookie 認証の状態変更リクエストでは
+// Sec-Fetch-Site / Origin を検証する。Bearer 認証は ambient ではないため免除。
+export function originOk(req: Request): boolean {
+  const secFetchSite = req.headers['sec-fetch-site'];
+  if (secFetchSite && !['same-origin', 'same-site', 'none'].includes(secFetchSite)) {
+    return false;
+  }
+  const origin = req.headers['origin'];
+  if (origin) {
+    try {
+      const originUrl = new URL(origin);
+      const expected = new URL(mailConfig.publicBaseUrl);
+      const host = req.headers['host'];
+      if (originUrl.origin !== expected.origin && originUrl.host !== host) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function csrfCheckForCookieAuth(req: Request, res: Response): boolean {
+  if (!STATE_CHANGING_METHODS.has(req.method)) return true;
+  if (!originOk(req)) {
+    res.status(403).json({ error: 'クロスサイトリクエストを拒否しました', code: 'csrf_rejected' });
+    return false;
+  }
+  return true;
+}
 
 // ログイン状態を確認する関所（ミドルウェア）
+// 認証元: Authorization: Bearer を優先し、無ければ __Host-motion_session Cookie。
+// Cookie 由来の JWT にも Bearer と同一の検証 (署名・token_version・status) を適用する。
 export const authenticateToken = async (req: Request, res: Response, next: NextFunction) => {
-  const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1]; // "Bearer トークン文字列" から抽出
+  const { token, viaCookie } = getRequestCredential(req);
 
   if (!token) {
     return res.status(401).json({ error: '認証トークンがありません' });
+  }
+
+  // Cookie 認証の状態変更リクエストは CSRF チェックを通す (APIキーは Bearer のみのため対象外)
+  if (viaCookie && !token.startsWith('motion_')) {
+    if (!csrfCheckForCookieAuth(req, res)) return;
+    (req as any).authViaCookie = true;
   }
 
   // APIキー認証 (motion_ で始まる場合)

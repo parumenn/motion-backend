@@ -1,6 +1,6 @@
 import express from 'express';
 import { pool } from '../db';
-import { authenticateToken, requireWriteAccess, requireStepUp } from '../middleware/auth';
+import { authenticateToken, requireWriteAccess, requireStepUp, csrfCheckForCookieAuth } from '../middleware/auth';
 import { enqueueMail, mailConfig } from '../mail';
 import {
   hashPassword,
@@ -15,6 +15,9 @@ import {
   markStepUp,
   tokenFingerprint,
   fingerprintOfToken,
+  setSessionCookie,
+  clearSessionCookie,
+  getSessionCookieToken,
 } from '../utils/authHelpers';
 
 const router = express.Router();
@@ -205,6 +208,7 @@ router.post('/login', async (req, res) => {
     const { token, user: safeUser } = await issueTokenForUser(user);
     clearLoginFailures(email);
 
+    setSessionCookie(res, token);
     res.json({ message: 'ログイン成功', token, user: safeUser });
   } catch (error) {
     console.error(error);
@@ -228,6 +232,19 @@ router.get('/me', authenticateToken, requireWriteAccess, async (req, res) => {
     console.error(error);
     res.status(500).json({ error: 'サーバーエラーが発生しました' });
   }
+});
+
+
+// 2c. ログアウト (POST /api/auth/logout)
+// httpOnly Cookie は JS から消せないため、サーバ側で期限切れ Cookie を返して消去する。
+// 認証必須にはしない (期限切れセッションでも Cookie を消せるようにする) が、
+// Cookie が付いた状態変更リクエストなので CSRF チェックは適用する。
+// 全セッション失効が必要な場合は /revoke-sessions (token_version) を使うこととし、
+// ここでは単一セッションの Cookie 消去のみ行う (JWT 自体は token_version で管理)。
+router.post('/logout', async (req, res) => {
+  if (getSessionCookieToken(req) && !csrfCheckForCookieAuth(req, res)) return;
+  clearSessionCookie(res);
+  return res.json({ ok: true });
 });
 
 // 3. パスワード変更 (POST /api/auth/password/change)
@@ -267,6 +284,7 @@ router.post('/password/change', authenticateToken, requireWriteAccess, async (re
 
     const { token } = await issueTokenForUser({ id: userId, email: user.email, role: (req as any).user.role });
     await markStepUp(userId, fingerprintOfToken(token));
+    setSessionCookie(res, token);
     return res.json({ ok: true, token });
   } catch (error) {
     console.error(error);
@@ -384,6 +402,7 @@ router.post('/revoke-sessions', authenticateToken, requireWriteAccess, requireSt
     await bumpTokenVersion(userId);
     const { rows } = await pool.query(`SELECT email, role FROM users WHERE id = $1`, [userId]);
     const { token } = await issueTokenForUser({ id: userId, email: rows[0].email, role: rows[0].role });
+    setSessionCookie(res, token);
     return res.json({ ok: true, token });
   } catch (error) {
     console.error(error);
