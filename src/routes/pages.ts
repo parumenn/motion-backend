@@ -5,6 +5,39 @@ import { convertBlocksToMarkdown } from '../utils/markdown';
 
 const router = express.Router();
 
+// M-01(d): defence-in-depth server-side sanitiser for stored block HTML.
+// Strips active-content tags, on* event attributes and javascript: URLs from
+// string block content (recursing into children). This is a small allowlist-
+// style stripper, not a full HTML parser; the primary XSS defence is the
+// render-time DOMPurify pass in the frontend. Applied on POST/PUT so content
+// written via API keys cannot store active markup.
+function sanitiseHtmlString(html: string): string {
+  let out = html;
+  out = out.replace(/<\s*(script|iframe|object|embed|form|link|meta|base|title|noscript)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '');
+  out = out.replace(/<\s*(script|iframe|object|embed|form|link|meta|base|title)\b[^>]*\/?>/gi, '');
+  out = out.replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  out = out.replace(/(href|src|xlink:href)\s*=\s*("\s*javascript:[^"]*"|'\s*javascript:[^']*'|javascript:[^\s>]+)/gi, '$1="#"');
+  out = out.replace(/(href|src)\s*=\s*("\s*data:text\/html[^"]*"|'\s*data:text\/html[^']*')/gi, '$1="#"');
+  return out;
+}
+function sanitiseBlocks(blocks: any): any {
+  if (!Array.isArray(blocks)) return blocks;
+  return blocks.map((b: any) => {
+    if (!b || typeof b !== 'object') return b;
+    const copy = { ...b };
+    if (typeof copy.content === 'string' && copy.type !== 'image' && copy.type !== 'page_link' && copy.type !== 'table') {
+      copy.content = sanitiseHtmlString(copy.content);
+    }
+    if (Array.isArray(copy.children)) copy.children = sanitiseBlocks(copy.children);
+    return copy;
+  });
+}
+function stripPasswordHash(page: any): any {
+  if (!page || typeof page !== 'object') return page;
+  const { password_hash, ...rest } = page;
+  return rest;
+}
+
 // すべてのページを取得 (サイドバーツリー用)
 // デフォルトではゴミ箱のページを除外する。?includeDeleted=true の場合のみ含める。
 router.get('/', authenticateToken, async (req, res) => {
@@ -30,15 +63,8 @@ router.get('/', authenticateToken, async (req, res) => {
           [userId]
         );
 
-    let pages = result.rows;
-
-    // APIキー経由のアクセスなら、全ページのパスワードハッシュを除外
-    if (user.isApiKey) {
-      pages = pages.map(page => {
-        const { password_hash, ...safePage } = page;
-        return safePage;
-      });
-    }
+    // M-03: password_hash is never returned, for ANY caller (JWT or API key).
+    const pages = result.rows.map(stripPasswordHash);
 
     res.json(pages);
   } catch (error) {
@@ -132,10 +158,8 @@ router.get('/:id', authenticateToken, async (req, res) => {
 
     page.body_markdown = convertBlocksToMarkdown(parsedBlocks);
 
-    // APIキー経由のアクセスなら、パスワードハッシュを除外
-    if (user.isApiKey) {
-      delete page.password_hash;
-    }
+    // M-03: password_hash is never returned, for ANY caller (JWT or API key).
+    delete page.password_hash;
 
     res.json(page);
   } catch (error) {
@@ -163,9 +187,9 @@ router.post('/', authenticateToken, requireScope('write:pages'), async (req, res
 
     const result = await pool.query(
       'INSERT INTO pages (id, user_id, parent_id, title, blocks, is_locked, password_hash, sort_order) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *',
-      [id, userId, parentId, title, JSON.stringify(blocks || []), isLocked, passwordHash, order]
+      [id, userId, parentId, title, JSON.stringify(sanitiseBlocks(blocks || [])), isLocked, passwordHash, order]
     );
-    res.status(201).json(result.rows[0]);
+    res.status(201).json(stripPasswordHash(result.rows[0]));
   } catch (error) {
     console.error('Create page error:', error);
     res.status(500).json({ error: '作成エラー' });
@@ -233,7 +257,7 @@ router.put('/:id', authenticateToken, requireScope('write:pages'), async (req, r
 
     // sortOrder を省略した場合は既存値を維持する（自動保存の PUT で順序が初期化されないように）。
     const baseSet = 'title = $1, parent_id = $2, blocks = $3, is_locked = $4, password_hash = $5, sort_order = COALESCE($6, sort_order), updated_at = CURRENT_TIMESTAMP, revision = revision + 1';
-    const baseParams = [title, parentId, JSON.stringify(blocks), isLocked, passwordHash, sortOrder ?? null, req.params.id, userId];
+    const baseParams = [title, parentId, JSON.stringify(sanitiseBlocks(blocks)), isLocked, passwordHash, sortOrder ?? null, req.params.id, userId];
     let result;
     if (useRevision) {
       result = await pool.query(
@@ -253,7 +277,7 @@ router.put('/:id', authenticateToken, requireScope('write:pages'), async (req, r
         baseParams
       );
     }
-    if (result.rows.length > 0) return res.json(result.rows[0]);
+    if (result.rows.length > 0) return res.json(stripPasswordHash(result.rows[0]));
 
     // 更新対象がない場合：ゴミ箱内なら 410、楽観ロックの不一致なら 409、
     // それ以外は 404（フロントは新規作成へ進む）

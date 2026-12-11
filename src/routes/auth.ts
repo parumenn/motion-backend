@@ -179,6 +179,13 @@ router.post('/login', async (req, res) => {
     const result = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
     const user = result.rows[0];
 
+    // M-07: run a dummy bcrypt compare for unknown users so the login path
+    // does not short-circuit (timing). Hash is of a known dummy string.
+    const DUMMY_PASSWORD_HASH = '$2b$10$2Ldltbpd.CCuz/5YVHF9luhwpvDGjM7DIqmqsmh/W7h6r8ACcoj4i';
+    if (!user) {
+      await verifyPassword(DUMMY_PASSWORD_HASH, password);
+    }
+
     // ユーザーが存在しない、またはパスワードが一致しない場合（文言は統一）
     if (!user || !(await verifyPassword(user.password_hash, password))) {
       recordLoginFailure(email, Date.now());

@@ -19,12 +19,14 @@ app.disable('x-powered-by');
 
 // セキュリティヘッダー（ZAPスキャン 2026-11-17 対応）
 // API は JSON 返却のみなので CSP は最も厳しい形にする。
-// /uploads は画像の直表示で CSP が邪魔をするため対象外（nosniff は付ける）。
+// M-02: /uploads にも CSP を付ける（sandbox でアクティブコンテンツ化を防ぐ）。
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  if (!req.path.startsWith('/uploads')) {
+  if (req.path.startsWith('/uploads')) {
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  } else {
     res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
   }
   if (req.path.startsWith('/api/')) {
@@ -38,7 +40,15 @@ const PORT = process.env.PORT || 3000;
 // CORS の影響を受けないため、ブラウザ経由の利用だけを許可すれば足りる）
 app.use(cors({ origin: mailConfig.publicBaseUrl }));
 app.use(express.json());
-app.use('/uploads', express.static('uploads'));
+// M-02: uploaded files are served as attachments under a sandboxed CSP so a
+// stored file can never render as active content on this origin.
+app.use('/uploads', express.static('uploads', {
+  setHeaders: (res) => {
+    res.setHeader('Content-Disposition', 'attachment');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+  },
+}));
 
 app.use('/api/auth', authRoutes);
 app.use('/api/auth', passkeyRoutes);
